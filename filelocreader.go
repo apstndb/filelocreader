@@ -1,13 +1,14 @@
 package filelocreader
 
 import (
+	"bytes"
 	"fmt"
-	"go/token"
 	"os"
 	"regexp"
 	"strconv"
 )
 
+// Location selects a half-open range on one line using 1-based byte columns.
 type Location struct {
 	Line, StartCol, EndCol int
 }
@@ -21,6 +22,9 @@ var re = regexp.MustCompile(`^(?P<filename>[^:].*):(?P<line>[0-9]*):(?P<startCol
 
 func ParseFileLocation(s string) (*FileLocation, error) {
 	matches := re.FindStringSubmatch(s)
+	if matches == nil {
+		return nil, fmt.Errorf("invalid file location %q, want filepath:line:begin-end", s)
+	}
 	filename := matches[re.SubexpIndex("filename")]
 
 	line, err := strconv.Atoi(matches[re.SubexpIndex("line")])
@@ -38,14 +42,21 @@ func ParseFileLocation(s string) (*FileLocation, error) {
 		return nil, err
 	}
 
-	return &FileLocation{
-		Filename: filename,
-		Loc: Location{
-			Line:     line,
-			StartCol: startCol,
-			EndCol:   endCol,
-		},
-	}, nil
+	loc := Location{Line: line, StartCol: startCol, EndCol: endCol}
+	if err := loc.validate(); err != nil {
+		return nil, err
+	}
+	return &FileLocation{Filename: filename, Loc: loc}, nil
+}
+
+func (loc Location) validate() error {
+	if loc.Line < 1 {
+		return fmt.Errorf("invalid line %d, want a positive line number", loc.Line)
+	}
+	if loc.StartCol < 1 || loc.EndCol < loc.StartCol {
+		return fmt.Errorf("invalid column range %d-%d, want 1 <= begin <= end", loc.StartCol, loc.EndCol)
+	}
+	return nil
 }
 
 func ExtractFileLocation(floc *FileLocation) ([]byte, error) {
@@ -61,15 +72,26 @@ func ExtractFileLocation(floc *FileLocation) ([]byte, error) {
 }
 
 func ExtractLocation(b []byte, floc *FileLocation) ([]byte, error) {
-	var fs token.FileSet
-	file := fs.AddFile(floc.Filename, 0, len(b))
-
-	for i, r := range b {
-		if r == '\n' {
-			file.AddLine(i)
-		}
+	if floc == nil {
+		return nil, fmt.Errorf("floc is nil")
 	}
-
-	linePos := int(file.LineStart(floc.Loc.Line))
-	return b[linePos+floc.Loc.StartCol : linePos+floc.Loc.EndCol], nil
+	loc := floc.Loc
+	if err := loc.validate(); err != nil {
+		return nil, err
+	}
+	for line := 1; line < loc.Line; line++ {
+		newline := bytes.IndexByte(b, '\n')
+		if newline < 0 {
+			return nil, fmt.Errorf("line %d out of range", loc.Line)
+		}
+		b = b[newline+1:]
+	}
+	if newline := bytes.IndexByte(b, '\n'); newline >= 0 {
+		b = bytes.TrimSuffix(b[:newline], []byte{'\r'})
+	}
+	begin, end := loc.StartCol-1, loc.EndCol-1
+	if end > len(b) {
+		return nil, fmt.Errorf("column %d out of range on line %d", loc.EndCol, loc.Line)
+	}
+	return b[begin:end], nil
 }
